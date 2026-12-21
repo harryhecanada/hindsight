@@ -116,6 +116,17 @@ class AntigravityLLM(CursorLLM):
     def _resolve_binary(self) -> str:
         return _resolve_binary()
 
+    def _schema_prompt_suffix(self, schema: dict[str, Any]) -> str:
+        """Instruct ``agy`` to return JSON via ``finish`` rather than raw text.
+
+        With ``--json-schema``, omitting this or asking for raw JSON triggers
+        ``force_invocation`` and doubles LLM calls.
+        """
+        return (
+            "\n\nReturn your answer by calling the `finish` tool with valid JSON matching this schema:\n"
+            f"{json.dumps(schema, separators=(',', ':'), ensure_ascii=False)}"
+        )
+
     async def _run(self, prompt: str, scope: str, schema: dict[str, Any] | None) -> _CliTurn:
         args = [
             self._binary,

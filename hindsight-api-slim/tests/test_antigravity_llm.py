@@ -129,6 +129,9 @@ async def test_structured_output_passes_the_schema_flag_and_parses_the_reply():
     assert result.content == _Answer(answer="42")
     schema = json.loads(seen.args[0][seen.args[0].index("--json-schema") + 1])
     assert "answer" in schema["properties"]
+    prompt = json.loads(seen.procs[0].stdin_payload)["message"]["content"]
+    assert "finish" in prompt
+    assert "Respond with ONLY the JSON" not in prompt
 
 
 @pytest.mark.asyncio

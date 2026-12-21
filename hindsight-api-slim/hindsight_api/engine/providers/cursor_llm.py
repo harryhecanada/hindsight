@@ -247,6 +247,13 @@ class CursorLLM(LLMInterface):
         """Find the CLI on PATH; ``AntigravityLLM`` overrides it to find ``agy``."""
         return _resolve_binary()
 
+    def _schema_prompt_suffix(self, schema: dict[str, Any]) -> str:
+        return (
+            "\n\nYou must respond with valid JSON matching this schema:\n"
+            f"{json.dumps(schema, separators=(',', ':'), ensure_ascii=False)}\n\n"
+            "Respond with ONLY the JSON, no markdown formatting."
+        )
+
     async def _run(self, prompt: str, scope: str, schema: dict[str, Any] | None) -> _CliTurn:
         """Run one headless agent turn.
 
@@ -396,11 +403,7 @@ class CursorLLM(LLMInterface):
         schema: dict[str, Any] | None = None
         if response_format is not None and hasattr(response_format, "model_json_schema"):
             schema = provider_json_schema(response_format)
-            prompt += (
-                "\n\nYou must respond with valid JSON matching this schema:\n"
-                f"{json.dumps(schema, separators=(',', ':'), ensure_ascii=False)}\n\n"
-                "Respond with ONLY the JSON, no markdown formatting."
-            )
+            prompt += self._schema_prompt_suffix(schema)
 
         last_exception: Exception | None = None
         for attempt in range(max_retries + 1):
