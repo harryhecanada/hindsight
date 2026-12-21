@@ -21,9 +21,14 @@ import asyncio
 import json
 import logging
 import os
+import re
 import shutil
 import tempfile
 import threading
+import time
+import uuid
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 
 from pydantic import BaseModel, Field, ValidationError
@@ -65,6 +70,88 @@ _SESSION_SETTINGS = json.dumps(
 #: even for a tool a later CLI adds outside the namespaces above.
 _workspace_lock = threading.Lock()
 _workspace: str | None = None
+_history_lock = threading.Lock()
+_last_prune_ts: float = 0.0
+_PRUNE_INTERVAL_SECONDS = 3600.0
+_DEFAULT_HISTORY_DIR = Path.home() / ".hindsight" / "antigravity-history"
+_DEFAULT_HISTORY_DAYS = 3
+_UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+
+
+def _history_settings() -> tuple[Path, int]:
+    history_dir = Path(os.environ.get("HINDSIGHT_API_ANTIGRAVITY_HISTORY_DIR") or _DEFAULT_HISTORY_DIR).expanduser()
+    raw_days = os.environ.get("HINDSIGHT_API_ANTIGRAVITY_HISTORY_DAYS", "").strip()
+    try:
+        days = int(raw_days) if raw_days else _DEFAULT_HISTORY_DAYS
+    except ValueError:
+        days = _DEFAULT_HISTORY_DAYS
+    return history_dir, max(days, 0)
+
+
+def _prune_old_history(history_dir: Path, days: int, *, now: datetime) -> None:
+    cutoff = (now - timedelta(days=days)).date()
+    for path in history_dir.glob("*.jsonl"):
+        try:
+            if datetime.strptime(path.stem, "%Y-%m-%d").date() < cutoff:
+                path.unlink(missing_ok=True)
+        except ValueError:
+            continue
+    logs_dir = history_dir / "logs"
+    if logs_dir.is_dir():
+        for child in logs_dir.iterdir():
+            if not child.is_dir():
+                continue
+            try:
+                if datetime.strptime(child.name, "%Y-%m-%d").date() < cutoff:
+                    shutil.rmtree(child, ignore_errors=True)
+            except ValueError:
+                continue
+
+
+def _archive_turn(history_dir: Path, days: int, record: dict[str, Any]) -> None:
+    """Keep a compact debug record for ``days`` days after deleting agy's full session."""
+    if days <= 0:
+        return
+    global _last_prune_ts
+    now = datetime.now(timezone.utc)
+    day_str = now.strftime("%Y-%m-%d")
+    try:
+        with _history_lock:
+            history_dir.mkdir(parents=True, exist_ok=True)
+            with (history_dir / f"{day_str}.jsonl").open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+            mono = time.monotonic()
+            if _last_prune_ts == 0.0 or (mono - _last_prune_ts) >= _PRUNE_INTERVAL_SECONDS:
+                _prune_old_history(history_dir, days, now=now)
+                _last_prune_ts = mono
+    except Exception:
+        logger.debug("Antigravity: failed to archive history record", exc_info=True)
+
+
+async def _cleanup_conversation(binary: str, conversation_id: str) -> None:
+    """Delete agy's saved DB and orphaned brain directory for one Hindsight turn."""
+    if not _UUID_RE.match(conversation_id):
+        return
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            binary,
+            "conversations",
+            "clean",
+            "--yes",
+            conversation_id,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        await asyncio.wait_for(proc.communicate(), timeout=15)
+    except Exception:
+        logger.debug(f"Antigravity: failed to clean conversation {conversation_id}", exc_info=True)
+    # agy conversations clean deletes conversations/<id>.db but leaves brain/<id> on disk.
+    brain_dir = Path.home() / ".gemini" / "antigravity-cli" / "brain" / conversation_id
+    try:
+        if brain_dir.is_dir():
+            shutil.rmtree(brain_dir)
+    except Exception:
+        logger.debug(f"Antigravity: failed to remove brain dir for {conversation_id}", exc_info=True)
 
 
 def _get_workspace() -> str:
@@ -94,6 +181,7 @@ class _AgyUsage(BaseModel):
 
 
 class _AgyResult(BaseModel):
+    conversation_id: str = ""
     status: str = ""
     response: str = ""
     #: The schema-validated answer, present when ``--json-schema`` was passed. Free-form
@@ -104,9 +192,10 @@ class _AgyResult(BaseModel):
 
 
 class _AgyEvent(BaseModel):
-    """The ``{"event": "result", "result": {...}}`` line a stream-json run ends with."""
+    """Stream-json event line emitted by ``agy``."""
 
     event: str
+    conversation_id: str = ""
     result: _AgyResult | None = None
 
 
@@ -128,6 +217,8 @@ class AntigravityLLM(CursorLLM):
         )
 
     async def _run(self, prompt: str, scope: str, schema: dict[str, Any] | None) -> _CliTurn:
+        history_dir, history_days = _history_settings()
+        log_file: Path | None = None
         args = [
             self._binary,
             "--input-format",
@@ -138,6 +229,15 @@ class AntigravityLLM(CursorLLM):
             "--settings",
             _SESSION_SETTINGS,
         ]
+        if history_days > 0:
+            day_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+            log_dir = history_dir / "logs" / day_str
+            try:
+                log_dir.mkdir(parents=True, exist_ok=True)
+                log_file = log_dir / f"{scope}-{uuid.uuid4().hex[:12]}.log"
+                args += ["--log-file", str(log_file)]
+            except OSError:
+                log_file = None
         if self.model:
             args += ["--model", self.model]
         if schema is not None:
@@ -174,6 +274,7 @@ class AntigravityLLM(CursorLLM):
             raise
 
         result: _AgyResult | None = None
+        conversation_id = ""
         for line in stdout.decode(errors="replace").splitlines():
             if not line.startswith("{"):
                 continue
@@ -181,8 +282,32 @@ class AntigravityLLM(CursorLLM):
                 event = _AgyEvent.model_validate_json(line)
             except ValidationError:
                 continue
+            if event.conversation_id and not conversation_id:
+                conversation_id = event.conversation_id
             if event.event == "result" and event.result is not None:
                 result = event.result
+                if event.result.conversation_id:
+                    conversation_id = event.result.conversation_id
+
+        if conversation_id:
+            _archive_turn(
+                history_dir,
+                history_days,
+                {
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                    "conversation_id": conversation_id,
+                    "scope": scope,
+                    "model": self.model,
+                    "returncode": proc.returncode,
+                    "status": result.status if result is not None else "NO_RESULT",
+                    "error": result.error if result is not None else "",
+                    "usage": result.usage.model_dump() if result is not None else None,
+                    "log_file": str(log_file) if log_file is not None else None,
+                    "response": (result.response or "")[:4000] if result is not None else "",
+                    "structured_output": result.structured_output if result is not None else None,
+                },
+            )
+            await _cleanup_conversation(self._binary, conversation_id)
 
         if result is None:
             detail = (stderr.decode(errors="replace").strip() or stdout.decode(errors="replace").strip())[-2000:]

@@ -188,3 +188,77 @@ def test_provider_is_registered():
     with patch("hindsight_api.engine.providers.antigravity_llm.shutil.which", return_value="/usr/bin/agy"):
         llm = create_llm_provider(provider="antigravity", api_key="", base_url="", model="m", reasoning_effort="low")
     assert isinstance(llm, AntigravityLLM)
+
+
+@pytest.mark.asyncio
+async def test_archives_history_cleans_conversation_and_prunes_old_files(tmp_path, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+
+    from hindsight_api.engine.providers import antigravity_llm
+
+    history_dir = tmp_path / "history"
+    old_day = (datetime.now(timezone.utc) - timedelta(days=5)).strftime("%Y-%m-%d")
+    old_jsonl = history_dir / f"{old_day}.jsonl"
+    old_log_dir = history_dir / "logs" / old_day
+    old_log_dir.mkdir(parents=True)
+    old_jsonl.write_text("{}\n")
+    (old_log_dir / "old.log").write_text("old")
+
+    conv_id = "12345678-1234-1234-1234-123456789abc"
+    fake_home = tmp_path / "home"
+    brain_dir = fake_home / ".gemini" / "antigravity-cli" / "brain" / conv_id
+    brain_dir.mkdir(parents=True)
+    (brain_dir / "note.txt").write_text("x")
+
+    monkeypatch.setenv("HINDSIGHT_API_ANTIGRAVITY_HISTORY_DIR", str(history_dir))
+    monkeypatch.setenv("HINDSIGHT_API_ANTIGRAVITY_HISTORY_DAYS", "3")
+    monkeypatch.setattr(antigravity_llm.Path, "home", classmethod(lambda cls: fake_home))
+    monkeypatch.setattr(antigravity_llm, "_last_prune_ts", 0.0)
+
+    stream = (
+        json.dumps({"event": "init", "conversation_id": conv_id})
+        + "\n"
+        + json.dumps(
+            {
+                "event": "result",
+                "result": {
+                    "conversation_id": conv_id,
+                    "status": "SUCCESS",
+                    "response": "ok",
+                    "usage": {"input_tokens": 10, "output_tokens": 2},
+                },
+            }
+        )
+        + "\n"
+    )
+    spawned = _Spawned()
+    result = await _call(stream, spawned=spawned)
+    assert result.content == "ok"
+
+    assert len(spawned.args) == 2
+    assert spawned.args[1][1:] == ["conversations", "clean", "--yes", conv_id]
+    assert not brain_dir.exists()
+    assert not old_jsonl.exists()
+    assert not old_log_dir.exists()
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    records = (history_dir / f"{today}.jsonl").read_text().splitlines()
+    assert len(records) == 1
+    assert json.loads(records[0])["conversation_id"] == conv_id
+
+
+@pytest.mark.asyncio
+async def test_invalid_conversation_id_is_not_cleaned(tmp_path, monkeypatch):
+    from hindsight_api.engine.providers import antigravity_llm
+
+    conv_id = "../escape"
+    monkeypatch.setenv("HINDSIGHT_API_ANTIGRAVITY_HISTORY_DIR", str(tmp_path / "history"))
+    monkeypatch.setattr(antigravity_llm, "_last_prune_ts", 0.0)
+    stream = (
+        json.dumps({"event": "init", "conversation_id": conv_id})
+        + "\n"
+        + json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": "ok"}})
+        + "\n"
+    )
+    spawned = _Spawned()
+    await _call(stream, spawned=spawned)
+    assert len(spawned.args) == 1
